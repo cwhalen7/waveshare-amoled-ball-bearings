@@ -14,6 +14,9 @@ constexpr float GRAVITY = 1180.0f;
 constexpr float RESTITUTION = 0.76f;
 constexpr float DRAG = 0.998f;
 constexpr float MAX_SPEED = 1050.0f;
+constexpr int CALIBRATION_BUTTON = 0;
+constexpr int CALIBRATION_SAMPLES = 100;
+constexpr float SENSOR_FILTER = 0.18f;
 
 struct Ball {
   float x, y, vx, vy, r;
@@ -28,6 +31,9 @@ uint16_t *frame = nullptr;
 uint16_t *transferBuffer = nullptr;
 float gx = 0, gy = 0;
 int previousX[BALL_COUNT], previousY[BALL_COUNT];
+portMUX_TYPE gravityMux = portMUX_INITIALIZER_UNLOCKED;
+volatile bool calibrationRequested = true;
+volatile bool calibrationComplete = false;
 
 Arduino_DataBus *bus = new Arduino_ESP32QSPI(
   LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3);
@@ -52,8 +58,12 @@ void resetBalls() {
   for (int i = 0; i < BALL_COUNT; ++i) {
     Ball &b = balls[i];
     b.r = 24 + (i * 7 % 17);
-    b.x = 70 + (i % 4) * 105 + (i * 13 % 21);
-    b.y = 70 + (i / 4) * 120 + (i * 17 % 25);
+    const int ringCount = i < 4 ? 4 : 8;
+    const int ringIndex = i < 4 ? i : i - 4;
+    const float angle = (2.0f * PI * ringIndex / ringCount) + (i < 4 ? 0.25f : 0.0f);
+    const float ringRadius = i < 4 ? 62.0f : 142.0f;
+    b.x = W * 0.5f + cosf(angle) * ringRadius;
+    b.y = H * 0.5f + sinf(angle) * ringRadius;
     b.vx = (i % 2 ? 1 : -1) * (35 + i * 7);
     b.vy = ((i + 1) % 2 ? 1 : -1) * (25 + i * 5);
     b.base = palette[i % 6];
@@ -89,25 +99,82 @@ void buildSphereSprite(Ball &ball) {
   }
 }
 
-void readGravity() {
-  if (!imu.getDataReady() || !imu.getAccelerometer(accel.x, accel.y, accel.z)) return;
-  // Board axes mapped to screen axes; low-pass filtering removes sensor chatter.
-  const float targetX = constrain(accel.y, -1.25f, 1.25f) * GRAVITY;
-  const float targetY = constrain(-accel.x, -1.25f, 1.25f) * GRAVITY;
-  gx += (targetX - gx) * 0.16f;
-  gy += (targetY - gy) * 0.16f;
+void publishGravity(float nextX, float nextY) {
+  portENTER_CRITICAL(&gravityMux);
+  gx = nextX;
+  gy = nextY;
+  portEXIT_CRITICAL(&gravityMux);
+}
+
+void calibrateImu(float &biasX, float &biasY) {
+  Serial.println("CALIBRATING: keep the device level");
+  calibrationComplete = false;
+  publishGravity(0, 0);
+  float sumX = 0, sumY = 0;
+  int samples = 0;
+  while (samples < CALIBRATION_SAMPLES) {
+    if (imu.getDataReady() && imu.getAccelerometer(accel.x, accel.y, accel.z)) {
+      sumX += accel.x;
+      sumY += accel.y;
+      ++samples;
+    }
+    vTaskDelay(pdMS_TO_TICKS(4));
+  }
+  biasX = sumX / samples;
+  biasY = sumY / samples;
+  calibrationRequested = false;
+  calibrationComplete = true;
+  Serial.printf("CALIBRATED: bias x=%.4f y=%.4f\n", biasX, biasY);
+}
+
+void sensorTask(void *) {
+  float biasX = 0, biasY = 0, filteredX = 0, filteredY = 0;
+  bool buttonWasDown = false;
+  for (;;) {
+    const bool buttonDown = digitalRead(CALIBRATION_BUTTON) == LOW;
+    if (buttonDown && !buttonWasDown) calibrationRequested = true;
+    buttonWasDown = buttonDown;
+
+    if (calibrationRequested) calibrateImu(biasX, biasY);
+    if (imu.getDataReady() && imu.getAccelerometer(accel.x, accel.y, accel.z)) {
+      float ax = accel.x - biasX, ay = accel.y - biasY;
+      if (fabsf(ax) < 0.018f) ax = 0;
+      if (fabsf(ay) < 0.018f) ay = 0;
+      const float targetX = constrain(ay, -1.25f, 1.25f) * GRAVITY;
+      const float targetY = constrain(-ax, -1.25f, 1.25f) * GRAVITY;
+      filteredX += (targetX - filteredX) * SENSOR_FILTER;
+      filteredY += (targetY - filteredY) * SENSOR_FILTER;
+      publishGravity(filteredX, filteredY);
+    }
+    vTaskDelay(pdMS_TO_TICKS(4));
+  }
 }
 
 void solvePhysics(float dt) {
+  float gravityX, gravityY;
+  portENTER_CRITICAL(&gravityMux);
+  gravityX = gx;
+  gravityY = gy;
+  portEXIT_CRITICAL(&gravityMux);
+
   for (Ball &b : balls) {
-    b.vx = constrain((b.vx + gx * dt) * DRAG, -MAX_SPEED, MAX_SPEED);
-    b.vy = constrain((b.vy + gy * dt) * DRAG, -MAX_SPEED, MAX_SPEED);
+    b.vx = constrain((b.vx + gravityX * dt) * DRAG, -MAX_SPEED, MAX_SPEED);
+    b.vy = constrain((b.vy + gravityY * dt) * DRAG, -MAX_SPEED, MAX_SPEED);
     b.x += b.vx * dt;
     b.y += b.vy * dt;
-    if (b.x < b.r) { b.x = b.r; b.vx = fabsf(b.vx) * RESTITUTION; }
-    if (b.x > W - b.r) { b.x = W - b.r; b.vx = -fabsf(b.vx) * RESTITUTION; }
-    if (b.y < b.r) { b.y = b.r; b.vy = fabsf(b.vy) * RESTITUTION; }
-    if (b.y > H - b.r) { b.y = H - b.r; b.vy = -fabsf(b.vy) * RESTITUTION; }
+    const float dx = b.x - W * 0.5f, dy = b.y - H * 0.5f;
+    const float limit = min(W, H) * 0.5f - b.r - 3.0f;
+    const float d2 = dx * dx + dy * dy;
+    if (d2 > limit * limit) {
+      const float d = sqrtf(d2), nx = dx / d, ny = dy / d;
+      b.x = W * 0.5f + nx * limit;
+      b.y = H * 0.5f + ny * limit;
+      const float outward = b.vx * nx + b.vy * ny;
+      if (outward > 0) {
+        b.vx -= (1.0f + RESTITUTION) * outward * nx;
+        b.vy -= (1.0f + RESTITUTION) * outward * ny;
+      }
+    }
   }
 
   for (int i = 0; i < BALL_COUNT; ++i) for (int j = i + 1; j < BALL_COUNT; ++j) {
@@ -184,6 +251,7 @@ void setup() {
   delay(250);
   Serial.println("Ball Bearings demo starting");
   Wire.begin(IIC_SDA, IIC_SCL);
+  pinMode(CALIBRATION_BUTTON, INPUT_PULLUP);
   display->begin(80000000);
   display->setBrightness(220);
   frame = static_cast<uint16_t *>(ps_malloc(W * H * sizeof(uint16_t)));
@@ -195,7 +263,7 @@ void setup() {
     Serial.println("ERROR: QMI8658 not found"); while (true) delay(1000);
   }
   imu.configAccelerometer(SensorQMI8658::ACC_RANGE_4G,
-                          SensorQMI8658::ACC_ODR_250Hz,
+                          SensorQMI8658::ACC_ODR_500Hz,
                           SensorQMI8658::LPF_MODE_0);
   imu.enableAccelerometer();
   resetBalls();
@@ -204,7 +272,12 @@ void setup() {
     previousX[i] = int(balls[i].x);
     previousY[i] = int(balls[i].y);
   }
-  Serial.println("READY: tilt the device to move the balls");
+  BaseType_t taskCreated = xTaskCreatePinnedToCore(
+    sensorTask, "imu", 4096, nullptr, 3, nullptr, 0);
+  if (taskCreated != pdPASS) {
+    Serial.println("ERROR: IMU task creation failed"); while (true) delay(1000);
+  }
+  Serial.println("READY: tilt to move; press BOOT to recalibrate");
 }
 
 void loop() {
@@ -213,7 +286,6 @@ void loop() {
   uint32_t now = micros();
   accumulator += min((now - previous) / 1000000.0f, 0.05f);
   previous = now;
-  readGravity();
   while (accumulator >= FIXED_DT) { solvePhysics(FIXED_DT); accumulator -= FIXED_DT; }
   render();
 

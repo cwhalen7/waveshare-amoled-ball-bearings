@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>AMOLED Ball Bearings Installer</title>
+  <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+  <style>
+    :root { color-scheme: dark; font-family: Inter, system-ui, sans-serif; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center;
+      background: radial-gradient(circle at 50% 20%, #25305a, #080a12 58%); color: #eef2ff; }
+    main { width: min(620px, calc(100% - 40px)); padding: 42px; text-align: center;
+      background: #101522dd; border: 1px solid #ffffff1c; border-radius: 28px;
+      box-shadow: 0 28px 80px #0009; }
+    .orb { width: 120px; height: 120px; margin: 0 auto 24px; border-radius: 50%;
+      background: radial-gradient(circle at 32% 25%, #fff 0 4%, #78e7ff 10%, #8057ff 45%, #211448 78%);
+      box-shadow: 0 18px 42px #6b55ff66; }
+    h1 { margin: 0 0 10px; font-size: clamp(2rem, 7vw, 3.6rem); line-height: .95; }
+    p { color: #b9c2dc; line-height: 1.6; }
+    ol { margin: 26px auto; max-width: 430px; text-align: left; color: #d9def0; line-height: 1.8; }
+    button { border: 0; border-radius: 999px; padding: 15px 27px; font: inherit; font-weight: 750;
+      color: #10131f; background: #8be9ff; cursor: pointer; }
+    small { display: block; margin-top: 22px; color: #7f89a4; }
+    a { color: #8be9ff; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="orb" aria-hidden="true"></div>
+    <h1>Ball Bearings</h1>
+    <p>Tilt-controlled physics for the Waveshare ESP32-S3 Touch AMOLED 1.75C.</p>
+    <ol>
+      <li>Connect the board with a USB-C data cable.</li>
+      <li>Use desktop Chrome or Edge and click Install.</li>
+      <li>Keep the board level while it calibrates, then tilt to play.</li>
+    </ol>
+    <esp-web-install-button manifest="manifest.json">
+      <button slot="activate">Install firmware</button>
+      <span slot="unsupported">Web Serial requires desktop Chrome or Edge.</span>
+      <span slot="not-allowed">Serve this page over HTTPS to enable installation.</span>
+    </esp-web-install-button>
+    <small>Installing replaces the current application firmware. Source on
+      <a href="https://github.com/cwhalen7/waveshare-amoled-ball-bearings">GitHub</a>.</small>
+  </main>
+</body>
+</html>
