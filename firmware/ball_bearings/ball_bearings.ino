@@ -8,8 +8,10 @@
 namespace {
 constexpr int W = LCD_WIDTH;
 constexpr int H = LCD_HEIGHT;
-constexpr int BALL_COUNT = 24;
-constexpr float INITIAL_RING_RADIUS = 120.0f;
+constexpr int BALL_COUNT = 70;
+constexpr int INNER_RING_COUNT = 20;
+constexpr float INNER_RING_RADIUS = 90.0f;
+constexpr float OUTER_RING_RADIUS = 180.0f;
 constexpr float FIXED_DT = 1.0f / 120.0f;
 constexpr float STANDARD_GRAVITY = 9.80665f;
 constexpr float ACCELERATION_PER_G = 165000.0f;
@@ -68,16 +70,23 @@ void unpack(uint16_t c, int &r, int &g, int &b) {
 
 void resetBalls() {
   const uint16_t palette[] = {
-    rgb565(205, 72, 82), rgb565(70, 160, 205), rgb565(205, 155, 58),
-    rgb565(125, 92, 190), rgb565(64, 178, 128), rgb565(190, 78, 160),
-    rgb565(170, 180, 190), rgb565(188, 112, 62)
+    rgb565(188, 194, 204), rgb565(202, 206, 212),
+    rgb565(174, 182, 192), rgb565(194, 200, 208),
+    rgb565(181, 188, 198), rgb565(207, 210, 214),
+    rgb565(168, 178, 190), rgb565(196, 202, 210)
   };
   for (int i = 0; i < BALL_COUNT; ++i) {
     Ball &b = balls[i];
-    b.r = 13.5f;
-    const float angle = -PI * 0.5f + i * (2.0f * PI / BALL_COUNT);
-    b.x = W * 0.5f + cosf(angle) * INITIAL_RING_RADIUS;
-    b.y = H * 0.5f + sinf(angle) * INITIAL_RING_RADIUS;
+    b.r = 10.8f;
+    const bool innerRing = i < INNER_RING_COUNT;
+    const int ringIndex = innerRing ? i : i - INNER_RING_COUNT;
+    const int ringCount = innerRing ? INNER_RING_COUNT
+                                    : BALL_COUNT - INNER_RING_COUNT;
+    const float ringRadius = innerRing ? INNER_RING_RADIUS
+                                       : OUTER_RING_RADIUS;
+    const float angle = -PI * 0.5f + ringIndex * (2.0f * PI / ringCount);
+    b.x = W * 0.5f + cosf(angle) * ringRadius;
+    b.y = H * 0.5f + sinf(angle) * ringRadius;
     b.vx = 0;
     b.vy = 0;
     b.base = palette[i % 8];
@@ -89,9 +98,15 @@ void resetBalls() {
 void recenterBalls() {
   for (int i = 0; i < BALL_COUNT; ++i) {
     Ball &b = balls[i];
-    const float angle = -PI * 0.5f + i * (2.0f * PI / BALL_COUNT);
-    b.x = W * 0.5f + cosf(angle) * INITIAL_RING_RADIUS;
-    b.y = H * 0.5f + sinf(angle) * INITIAL_RING_RADIUS;
+    const bool innerRing = i < INNER_RING_COUNT;
+    const int ringIndex = innerRing ? i : i - INNER_RING_COUNT;
+    const int ringCount = innerRing ? INNER_RING_COUNT
+                                    : BALL_COUNT - INNER_RING_COUNT;
+    const float ringRadius = innerRing ? INNER_RING_RADIUS
+                                       : OUTER_RING_RADIUS;
+    const float angle = -PI * 0.5f + ringIndex * (2.0f * PI / ringCount);
+    b.x = W * 0.5f + cosf(angle) * ringRadius;
+    b.y = H * 0.5f + sinf(angle) * ringRadius;
     b.vx = 0;
     b.vy = 0;
   }
@@ -112,17 +127,35 @@ void buildSphereSprite(Ball &ball) {
     if (d2 > rr) { pixel = 0; continue; }
     float z = sqrtf(max(0.0f, 1.0f - d2 / rr));
     float nx = dx / ball.r, ny = dy / ball.r;
-    float diffuse = max(0.0f, -0.42f * nx - 0.55f * ny + 0.72f * z);
-    float hx = nx + 0.40f, hy = ny + 0.55f, hz = z - 0.72f;
-    float spec = powf(max(0.0f, 1.0f - (hx*hx + hy*hy + hz*hz) * 2.1f), 9.0f);
-    // A cool horizon reflection and dark rim make the surface read as metal.
-    float band = powf(max(0.0f, 1.0f - fabsf(ny + 0.08f) * 5.0f), 3.0f) * z;
-    float rim = powf(z, 0.55f);
-    float light = (0.18f + 0.82f * rim) * (0.34f + 0.66f * diffuse);
-    int white = int(255.0f * spec + 92.0f * band);
-    pixel = rgb565(constrain(int(br * light) + white, 0, 255),
-                   constrain(int(bg * light) + white, 0, 255),
-                   constrain(int(bb * light) + white + int(24.0f * band), 0, 255));
+    const float keyLight =
+      max(0.0f, -0.42f * nx - 0.52f * ny + 0.74f * z);
+    const float horizon =
+      expf(-powf((ny + 0.15f) * 9.0f, 2.0f)) * z;
+    const float darkReflection =
+      expf(-powf((ny - 0.12f) * 7.0f, 2.0f)) * z;
+    const float lowerReflection = powf(max(0.0f, ny), 2.0f) * z;
+    const float rim = powf(z, 0.40f);
+
+    // Two compact reflected lights create the hard highlights of polished
+    // steel rather than the broad highlight of painted plastic.
+    const float highlight =
+      expf(-((nx + 0.42f) * (nx + 0.42f) +
+             (ny + 0.45f) * (ny + 0.45f)) * 48.0f) * z;
+    const float secondaryHighlight =
+      expf(-((nx - 0.36f) * (nx - 0.36f) +
+             (ny - 0.28f) * (ny - 0.28f)) * 90.0f) * z;
+
+    float reflection =
+      (0.10f + 0.50f * keyLight + 0.52f * horizon -
+       0.27f * darkReflection + 0.22f * lowerReflection) * rim;
+    reflection = constrain(reflection, 0.025f, 1.0f);
+    const int white = int(255.0f * highlight +
+                          145.0f * secondaryHighlight);
+    const int skyTint = int(18.0f * horizon + 8.0f * max(0.0f, -ny));
+    const int warmTint = int(7.0f * lowerReflection);
+    pixel = rgb565(constrain(int(br * reflection) + white + warmTint, 0, 255),
+                   constrain(int(bg * reflection) + white + 2, 0, 255),
+                   constrain(int(bb * reflection) + white + skyTint, 0, 255));
     // Zero is the transparent marker, so preserve extremely dark edge pixels.
     if (pixel == 0) pixel = 1;
   }

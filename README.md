@@ -4,7 +4,7 @@ A tilt-controlled shiny ball-bearing physics demo for the Waveshare
 ESP32-S3-Touch-AMOLED-1.75C (SKU 33691).
 
 The QMI8658 accelerometer and gyroscope are fused into a responsive 3D gravity
-vector. Twenty-four simulated metallic balls collide with one another and the
+vector. Seventy simulated steel ball bearings collide with one another and the
 circular screen edge, rendered into a 466×466 RGB565 framebuffer with cached
 diffuse, specular, and horizon-reflection shading. The current firmware runs at
 about 25 FPS and includes a faint on-screen FPS readout for live diagnostics.
