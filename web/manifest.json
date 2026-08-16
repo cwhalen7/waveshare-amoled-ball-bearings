@@ -1,6 +1,6 @@
 {
-  "name": "AMOLED Ball Bearings",
-  "version": "2.0.0",
+  "name": "Waveshare AMOLED App Launcher",
+  "version": "3.0.0",
   "new_install_prompt_erase": false,
   "new_install_improv_wait_time": 0,
   "builds": [
