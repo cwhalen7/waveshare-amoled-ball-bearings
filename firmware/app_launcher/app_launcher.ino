@@ -8,6 +8,7 @@
 
 #include "app_framework.h"
 #include "ball_bearings_app.h"
+#include "beer_app.h"
 #include "framebuffer_graphics.h"
 #include "fluidbox_app.h"
 #include "touch_cst9217.h"
@@ -51,8 +52,12 @@ uint16_t *frame = nullptr;
 
 BallBearingsApp ballBearingsApp;
 FluidBoxApp fluidBoxApp;
-App *apps[] = {&ballBearingsApp, &fluidBoxApp};
+BeerApp beerApp;
+App *apps[] = {&ballBearingsApp, &fluidBoxApp, &beerApp};
 constexpr int kAppCount = sizeof(apps) / sizeof(apps[0]);
+constexpr int kHomeCardX[kAppCount] = {145, 321, 233};
+constexpr int kHomeCardY[kAppCount] = {181, 181, 327};
+constexpr int kHomeCardRadius = 67;
 App *activeApp = nullptr;
 
 portMUX_TYPE tiltMux = portMUX_INITIALIZER_UNLOCKED;
@@ -404,44 +409,79 @@ void drawBearingIcon(int centerX, int centerY, int radius) {
              rgb565(250, 252, 255));
 }
 
+void drawPintIcon(int centerX, int centerY) {
+  const uint16_t glass = rgb565(214, 220, 210);
+  const uint16_t amber = rgb565(222, 126, 12);
+  const uint16_t brightAmber = rgb565(255, 179, 28);
+  const uint16_t foam = rgb565(255, 239, 190);
+  circle(frame, kWidth, kHeight, centerX + 27, centerY + 4, 19, glass);
+  circle(frame, kWidth, kHeight, centerX + 27, centerY + 4, 13,
+         rgb565(45, 29, 18));
+  fillRect(frame, kWidth, kHeight, centerX - 24, centerY - 28,
+           48, 57, glass);
+  fillRect(frame, kWidth, kHeight, centerX - 19, centerY - 23,
+           38, 47, amber);
+  fillRect(frame, kWidth, kHeight, centerX - 14, centerY - 16,
+           7, 35, brightAmber);
+  fillCircle(frame, kWidth, kHeight, centerX - 13, centerY - 21, 9, foam);
+  fillCircle(frame, kWidth, kHeight, centerX, centerY - 22, 11, foam);
+  fillCircle(frame, kWidth, kHeight, centerX + 13, centerY - 20, 9, foam);
+}
+
 void renderHome() {
   clear(frame, kWidth, kHeight, rgb565(5, 9, 18));
   centeredText(frame, kWidth, kHeight, kWidth / 2,
-               66, "APP LAUNCHER", 3, rgb565(224, 238, 246));
+               39, "APP LAUNCHER", 3, rgb565(224, 238, 246));
+  char installedLabel[24];
+  snprintf(installedLabel, sizeof(installedLabel), "%d APPS INSTALLED", kAppCount);
   centeredText(frame, kWidth, kHeight, kWidth / 2,
-               99, "2 APPS INSTALLED", 1, rgb565(88, 126, 145));
+               70, installedLabel, 1, rgb565(88, 126, 145));
 
-  fillCircle(frame, kWidth, kHeight, 142, 232, 79, rgb565(14, 30, 47));
-  circle(frame, kWidth, kHeight, 142, 232, 79, rgb565(52, 110, 142));
-  drawBearingIcon(142, 211, 40);
-  centeredText(frame, kWidth, kHeight, 142,
-               267, apps[0]->name(), 2, rgb565(226, 238, 244));
-  centeredText(frame, kWidth, kHeight, 142,
-               289, apps[0]->subtitle(), 1, rgb565(101, 160, 182));
+  fillCircle(frame, kWidth, kHeight, kHomeCardX[0], kHomeCardY[0],
+             kHomeCardRadius, rgb565(14, 30, 47));
+  circle(frame, kWidth, kHeight, kHomeCardX[0], kHomeCardY[0],
+         kHomeCardRadius, rgb565(52, 110, 142));
+  drawBearingIcon(kHomeCardX[0], 163, 30);
+  centeredText(frame, kWidth, kHeight, kHomeCardX[0],
+               205, apps[0]->name(), 2, rgb565(226, 238, 244));
+  centeredText(frame, kWidth, kHeight, kHomeCardX[0],
+               226, apps[0]->subtitle(), 1, rgb565(101, 160, 182));
 
-  fillCircle(frame, kWidth, kHeight, 324, 232, 79, rgb565(24, 24, 53));
-  circle(frame, kWidth, kHeight, 324, 232, 79, rgb565(116, 86, 194));
-  fillCircle(frame, kWidth, kHeight, 307, 219, 15, rgb565(22, 91, 205));
-  fillCircle(frame, kWidth, kHeight, 329, 203, 13, rgb565(51, 145, 241));
-  fillCircle(frame, kWidth, kHeight, 342, 226, 16, rgb565(101, 191, 250));
-  fillCircle(frame, kWidth, kHeight, 318, 239, 14, rgb565(39, 125, 231));
-  fillCircle(frame, kWidth, kHeight, 303, 214, 5, rgb565(205, 235, 255));
-  fillCircle(frame, kWidth, kHeight, 338, 220, 5, rgb565(225, 244, 255));
-  centeredText(frame, kWidth, kHeight, 324,
-               267, apps[1]->name(), 2, rgb565(226, 238, 244));
-  centeredText(frame, kWidth, kHeight, 324,
-               289, apps[1]->subtitle(), 1, rgb565(156, 124, 232));
+  fillCircle(frame, kWidth, kHeight, kHomeCardX[1], kHomeCardY[1],
+             kHomeCardRadius, rgb565(24, 24, 53));
+  circle(frame, kWidth, kHeight, kHomeCardX[1], kHomeCardY[1],
+         kHomeCardRadius, rgb565(116, 86, 194));
+  fillCircle(frame, kWidth, kHeight, 304, 164, 12, rgb565(22, 91, 205));
+  fillCircle(frame, kWidth, kHeight, 326, 151, 11, rgb565(51, 145, 241));
+  fillCircle(frame, kWidth, kHeight, 340, 171, 13, rgb565(101, 191, 250));
+  fillCircle(frame, kWidth, kHeight, 317, 184, 12, rgb565(39, 125, 231));
+  fillCircle(frame, kWidth, kHeight, 301, 158, 4, rgb565(205, 235, 255));
+  fillCircle(frame, kWidth, kHeight, 337, 166, 4, rgb565(225, 244, 255));
+  centeredText(frame, kWidth, kHeight, kHomeCardX[1],
+               205, apps[1]->name(), 2, rgb565(226, 238, 244));
+  centeredText(frame, kWidth, kHeight, kHomeCardX[1],
+               226, apps[1]->subtitle(), 1, rgb565(156, 124, 232));
+
+  fillCircle(frame, kWidth, kHeight, kHomeCardX[2], kHomeCardY[2],
+             kHomeCardRadius, rgb565(49, 30, 13));
+  circle(frame, kWidth, kHeight, kHomeCardX[2], kHomeCardY[2],
+         kHomeCardRadius, rgb565(192, 119, 31));
+  drawPintIcon(kHomeCardX[2], 309);
+  centeredText(frame, kWidth, kHeight, kHomeCardX[2],
+               351, apps[2]->name(), 2, rgb565(255, 236, 198));
+  centeredText(frame, kWidth, kHeight, kHomeCardX[2],
+               372, apps[2]->subtitle(), 1, rgb565(211, 155, 70));
 
   const char *status = calibrationRunning
                            ? "CALIBRATING - KEEP FLAT"
                            : (calibrationOkay ? "TOUCH AN APP"
                                              : "KEEP FLAT - CALIBRATING");
   centeredText(frame, kWidth, kHeight, kWidth / 2,
-               382, status, 1,
+               408, status, 1,
                calibrationOkay ? rgb565(93, 183, 158)
                                 : rgb565(214, 165, 78));
   centeredText(frame, kWidth, kHeight, kWidth / 2,
-               405, "HOLD BOOT TO RECALIBRATE", 1, rgb565(63, 84, 98));
+               431, "HOLD BOOT TO RECALIBRATE", 1, rgb565(63, 84, 98));
 }
 
 void drawAppOverlay() {
@@ -495,14 +535,14 @@ void handleTouch(const TouchPoint &point) {
     return;
   }
 
-  const int firstDx = point.x - 142;
-  const int firstDy = point.y - 232;
-  const int secondDx = point.x - 324;
-  const int secondDy = point.y - 232;
-  if (firstDx * firstDx + firstDy * firstDy <= 90 * 90) {
-    launch(apps[0]);
-  } else if (secondDx * secondDx + secondDy * secondDy <= 90 * 90) {
-    launch(apps[1]);
+  for (int index = 0; index < kAppCount; ++index) {
+    const int dx = point.x - kHomeCardX[index];
+    const int dy = point.y - kHomeCardY[index];
+    if (dx * dx + dy * dy <= (kHomeCardRadius + 10) *
+                                  (kHomeCardRadius + 10)) {
+      launch(apps[index]);
+      return;
+    }
   }
 }
 

@@ -9,6 +9,8 @@ The launcher currently contains:
 - **Balls** — the 70-bearing tilt-physics demo.
 - **FluidBox** — a 700-particle 3D fluid adapted from
   [v4c38/esp32-fluidbox](https://github.com/v4c38/esp32-fluidbox).
+- **Pocket Pint** — a procedural amber drink with gravity-leveled foam,
+  carbonation, shake response, and a tilt-to-drink illusion.
 
 Tap an app card to open it. Tap the faint **< Home** control at the top of an
 app, or short-press BOOT, to return to the launcher. Hold BOOT for at least one
@@ -65,6 +67,10 @@ The FluidBox port preserves the upstream Clavet double-density solver, 3D
 rotating-frame forces, perspective, depth dimming, speed-based colour, and
 particle highlights. Its enclosure is cylindrical to match this device's round
 466×466 display. See `firmware/app_launcher/FLUIDBOX_NOTICE.md` for attribution.
+
+Pocket Pint uses the fused motion vector to keep the drink surface level in any
+screen orientation. Hold the device upright to arm it, then tilt the top toward
+you to drain the glass. Shake for extra foam; tap the empty glass to refill.
 
 The original standalone build remains in `firmware/ball_bearings` as a recovery
 target. Waveshare also publishes factory recovery images in its official board
