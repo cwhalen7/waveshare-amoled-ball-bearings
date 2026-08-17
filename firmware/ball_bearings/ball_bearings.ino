@@ -8,15 +8,30 @@
 namespace {
 constexpr int W = LCD_WIDTH;
 constexpr int H = LCD_HEIGHT;
-constexpr int BALL_COUNT = 12;
-constexpr float FIXED_DT = 1.0f / 60.0f;
-constexpr float GRAVITY = 1180.0f;
-constexpr float RESTITUTION = 0.76f;
-constexpr float DRAG = 0.998f;
-constexpr float MAX_SPEED = 1050.0f;
+constexpr int BALL_COUNT = 70;
+constexpr int INNER_RING_COUNT = 20;
+constexpr float INNER_RING_RADIUS = 90.0f;
+constexpr float OUTER_RING_RADIUS = 180.0f;
+constexpr float FIXED_DT = 1.0f / 120.0f;
+constexpr float STANDARD_GRAVITY = 9.80665f;
+constexpr float ACCELERATION_PER_G = 165000.0f;
+constexpr float ROLLING_DRAG = 1.2f;
+constexpr float MAX_SPEED = 3000.0f;
+constexpr float WALL_RESTITUTION = 0.68f;
+constexpr float BALL_RESTITUTION = 0.82f;
+constexpr float DEADZONE_G = 0.0015f;
+constexpr float FUSION_TIME_CONSTANT = 0.12f;
+constexpr float LINEAR_ACCELERATION_GAIN = 0.90f;
 constexpr int CALIBRATION_BUTTON = 0;
-constexpr int CALIBRATION_SAMPLES = 100;
-constexpr float SENSOR_FILTER = 0.18f;
+constexpr int CALIBRATION_SAMPLES = 200;
+constexpr int CALIBRATION_RETRIES = 5;
+constexpr float CALIBRATION_STABILITY_G = 0.1f / STANDARD_GRAVITY;
+constexpr float CALIBRATION_STABILITY_DPS = 2.0f;
+
+struct ImuBias {
+  float ax, ay, az;
+  float gx, gy, gz;
+};
 
 struct Ball {
   float x, y, vx, vy, r;
@@ -27,13 +42,14 @@ struct Ball {
 Ball balls[BALL_COUNT];
 SensorQMI8658 imu;
 IMUdata accel;
+IMUdata gyro;
 uint16_t *frame = nullptr;
-uint16_t *transferBuffer = nullptr;
 float gx = 0, gy = 0;
-int previousX[BALL_COUNT], previousY[BALL_COUNT];
+float displayedFps = 0;
 portMUX_TYPE gravityMux = portMUX_INITIALIZER_UNLOCKED;
 volatile bool calibrationRequested = true;
 volatile bool calibrationComplete = false;
+volatile bool recenterRequested = false;
 
 Arduino_DataBus *bus = new Arduino_ESP32QSPI(
   LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3);
@@ -41,10 +57,12 @@ Arduino_CO5300 *display = new Arduino_CO5300(
   bus, LCD_RESET, 0, W, H, 6, 0, 0, 0);
 
 uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
-  return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+  const uint16_t native = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+  return __builtin_bswap16(native);
 }
 
 void unpack(uint16_t c, int &r, int &g, int &b) {
+  c = __builtin_bswap16(c);
   r = ((c >> 11) & 31) * 255 / 31;
   g = ((c >> 5) & 63) * 255 / 63;
   b = (c & 31) * 255 / 31;
@@ -52,23 +70,45 @@ void unpack(uint16_t c, int &r, int &g, int &b) {
 
 void resetBalls() {
   const uint16_t palette[] = {
-    rgb565(255, 65, 95), rgb565(40, 205, 255), rgb565(255, 184, 38),
-    rgb565(134, 82, 255), rgb565(61, 235, 146), rgb565(255, 84, 214)
+    rgb565(188, 194, 204), rgb565(202, 206, 212),
+    rgb565(174, 182, 192), rgb565(194, 200, 208),
+    rgb565(181, 188, 198), rgb565(207, 210, 214),
+    rgb565(168, 178, 190), rgb565(196, 202, 210)
   };
   for (int i = 0; i < BALL_COUNT; ++i) {
     Ball &b = balls[i];
-    b.r = 24 + (i * 7 % 17);
-    const int ringCount = i < 4 ? 4 : 8;
-    const int ringIndex = i < 4 ? i : i - 4;
-    const float angle = (2.0f * PI * ringIndex / ringCount) + (i < 4 ? 0.25f : 0.0f);
-    const float ringRadius = i < 4 ? 62.0f : 142.0f;
+    b.r = 10.8f;
+    const bool innerRing = i < INNER_RING_COUNT;
+    const int ringIndex = innerRing ? i : i - INNER_RING_COUNT;
+    const int ringCount = innerRing ? INNER_RING_COUNT
+                                    : BALL_COUNT - INNER_RING_COUNT;
+    const float ringRadius = innerRing ? INNER_RING_RADIUS
+                                       : OUTER_RING_RADIUS;
+    const float angle = -PI * 0.5f + ringIndex * (2.0f * PI / ringCount);
     b.x = W * 0.5f + cosf(angle) * ringRadius;
     b.y = H * 0.5f + sinf(angle) * ringRadius;
-    b.vx = (i % 2 ? 1 : -1) * (35 + i * 7);
-    b.vy = ((i + 1) % 2 ? 1 : -1) * (25 + i * 5);
-    b.base = palette[i % 6];
+    b.vx = 0;
+    b.vy = 0;
+    b.base = palette[i % 8];
     b.sprite = nullptr;
     b.spriteSize = 0;
+  }
+}
+
+void recenterBalls() {
+  for (int i = 0; i < BALL_COUNT; ++i) {
+    Ball &b = balls[i];
+    const bool innerRing = i < INNER_RING_COUNT;
+    const int ringIndex = innerRing ? i : i - INNER_RING_COUNT;
+    const int ringCount = innerRing ? INNER_RING_COUNT
+                                    : BALL_COUNT - INNER_RING_COUNT;
+    const float ringRadius = innerRing ? INNER_RING_RADIUS
+                                       : OUTER_RING_RADIUS;
+    const float angle = -PI * 0.5f + ringIndex * (2.0f * PI / ringCount);
+    b.x = W * 0.5f + cosf(angle) * ringRadius;
+    b.y = H * 0.5f + sinf(angle) * ringRadius;
+    b.vx = 0;
+    b.vy = 0;
   }
 }
 
@@ -87,110 +127,294 @@ void buildSphereSprite(Ball &ball) {
     if (d2 > rr) { pixel = 0; continue; }
     float z = sqrtf(max(0.0f, 1.0f - d2 / rr));
     float nx = dx / ball.r, ny = dy / ball.r;
-    float diffuse = max(0.0f, -0.42f * nx - 0.55f * ny + 0.72f * z);
-    float hx = nx + 0.40f, hy = ny + 0.55f, hz = z - 0.72f;
-    float spec = powf(max(0.0f, 1.0f - (hx*hx + hy*hy + hz*hz) * 1.8f), 5.0f);
-    float light = (0.28f + 0.72f * z) * (0.42f + 0.58f * diffuse);
-    pixel = rgb565(constrain(int(br * light + 255 * spec), 0, 255),
-                   constrain(int(bg * light + 255 * spec), 0, 255),
-                   constrain(int(bb * light + 255 * spec), 0, 255));
+    const float keyLight =
+      max(0.0f, -0.42f * nx - 0.52f * ny + 0.74f * z);
+    const float horizon =
+      expf(-powf((ny + 0.15f) * 9.0f, 2.0f)) * z;
+    const float darkReflection =
+      expf(-powf((ny - 0.12f) * 7.0f, 2.0f)) * z;
+    const float lowerReflection = powf(max(0.0f, ny), 2.0f) * z;
+    const float rim = powf(z, 0.40f);
+
+    // Two compact reflected lights create the hard highlights of polished
+    // steel rather than the broad highlight of painted plastic.
+    const float highlight =
+      expf(-((nx + 0.42f) * (nx + 0.42f) +
+             (ny + 0.45f) * (ny + 0.45f)) * 48.0f) * z;
+    const float secondaryHighlight =
+      expf(-((nx - 0.36f) * (nx - 0.36f) +
+             (ny - 0.28f) * (ny - 0.28f)) * 90.0f) * z;
+
+    float reflection =
+      (0.10f + 0.50f * keyLight + 0.52f * horizon -
+       0.27f * darkReflection + 0.22f * lowerReflection) * rim;
+    reflection = constrain(reflection, 0.025f, 1.0f);
+    const int white = int(255.0f * highlight +
+                          145.0f * secondaryHighlight);
+    const int skyTint = int(18.0f * horizon + 8.0f * max(0.0f, -ny));
+    const int warmTint = int(7.0f * lowerReflection);
+    pixel = rgb565(constrain(int(br * reflection) + white + warmTint, 0, 255),
+                   constrain(int(bg * reflection) + white + 2, 0, 255),
+                   constrain(int(bb * reflection) + white + skyTint, 0, 255));
     // Zero is the transparent marker, so preserve extremely dark edge pixels.
     if (pixel == 0) pixel = 1;
   }
 }
 
-void publishGravity(float nextX, float nextY) {
+void publishTilt(float nextX, float nextY) {
   portENTER_CRITICAL(&gravityMux);
   gx = nextX;
   gy = nextY;
   portEXIT_CRITICAL(&gravityMux);
 }
 
-void calibrateImu(float &biasX, float &biasY) {
+void calibrateImu(ImuBias &bias) {
   Serial.println("CALIBRATING: keep the device level");
   calibrationComplete = false;
-  publishGravity(0, 0);
-  float sumX = 0, sumY = 0;
-  int samples = 0;
-  while (samples < CALIBRATION_SAMPLES) {
-    if (imu.getDataReady() && imu.getAccelerometer(accel.x, accel.y, accel.z)) {
-      sumX += accel.x;
-      sumY += accel.y;
-      ++samples;
+  publishTilt(0, 0);
+  for (int attempt = 1; attempt <= CALIBRATION_RETRIES; ++attempt) {
+    float sumAx = 0, sumAy = 0, sumAz = 0;
+    float sumGx = 0, sumGy = 0, sumGz = 0;
+    float minAx = 10, maxAx = -10, minAy = 10, maxAy = -10;
+    float minGx = 10000, maxGx = -10000;
+    float minGy = 10000, maxGy = -10000;
+    float minGz = 10000, maxGz = -10000;
+    int samples = 0;
+    while (samples < CALIBRATION_SAMPLES) {
+      if (imu.getAccelerometer(accel.x, accel.y, accel.z) &&
+          imu.getGyroscope(gyro.x, gyro.y, gyro.z)) {
+        sumAx += accel.x;
+        sumAy += accel.y;
+        sumAz += accel.z;
+        sumGx += gyro.x;
+        sumGy += gyro.y;
+        sumGz += gyro.z;
+        minAx = min(minAx, accel.x); maxAx = max(maxAx, accel.x);
+        minAy = min(minAy, accel.y); maxAy = max(maxAy, accel.y);
+        minGx = min(minGx, gyro.x); maxGx = max(maxGx, gyro.x);
+        minGy = min(minGy, gyro.y); maxGy = max(maxGy, gyro.y);
+        minGz = min(minGz, gyro.z); maxGz = max(maxGz, gyro.z);
+        ++samples;
+      }
+      vTaskDelay(pdMS_TO_TICKS(5));
     }
-    vTaskDelay(pdMS_TO_TICKS(4));
+    const float accelRangeX = maxAx - minAx;
+    const float accelRangeY = maxAy - minAy;
+    const float gyroRange = max(maxGx - minGx,
+                                max(maxGy - minGy, maxGz - minGz));
+    if (accelRangeX <= CALIBRATION_STABILITY_G &&
+        accelRangeY <= CALIBRATION_STABILITY_G &&
+        gyroRange <= CALIBRATION_STABILITY_DPS) {
+      bias.ax = sumAx / samples;
+      bias.ay = sumAy / samples;
+      // Level calibration defines the panel normal as +1 g.
+      bias.az = sumAz / samples - 1.0f;
+      bias.gx = sumGx / samples;
+      bias.gy = sumGy / samples;
+      bias.gz = sumGz / samples;
+      calibrationRequested = false;
+      calibrationComplete = true;
+      recenterRequested = true;
+      Serial.printf("CALIBRATED: accel=(%.4f,%.4f,%.4f) gyro=(%.3f,%.3f,%.3f)\n",
+                    bias.ax, bias.ay, bias.az,
+                    bias.gx, bias.gy, bias.gz);
+      return;
+    }
+    Serial.printf("CALIBRATION RETRY %d/%d: accel range=(%.4f,%.4f)g gyro=%.2fdps\n",
+                  attempt, CALIBRATION_RETRIES,
+                  accelRangeX, accelRangeY, gyroRange);
   }
-  biasX = sumX / samples;
-  biasY = sumY / samples;
   calibrationRequested = false;
-  calibrationComplete = true;
-  Serial.printf("CALIBRATED: bias x=%.4f y=%.4f\n", biasX, biasY);
+  calibrationComplete = false;
+  Serial.println("CALIBRATION FAILED: press BOOT while flat and still");
 }
 
 void sensorTask(void *) {
-  float biasX = 0, biasY = 0, filteredX = 0, filteredY = 0;
+  ImuBias bias = {};
+  float gravityX = 0;
+  float gravityY = 0;
+  float gravityZ = 1;
   bool buttonWasDown = false;
+  uint32_t previousUpdate = micros();
   for (;;) {
     const bool buttonDown = digitalRead(CALIBRATION_BUTTON) == LOW;
     if (buttonDown && !buttonWasDown) calibrationRequested = true;
     buttonWasDown = buttonDown;
 
-    if (calibrationRequested) calibrateImu(biasX, biasY);
-    if (imu.getDataReady() && imu.getAccelerometer(accel.x, accel.y, accel.z)) {
-      float ax = accel.x - biasX, ay = accel.y - biasY;
-      if (fabsf(ax) < 0.018f) ax = 0;
-      if (fabsf(ay) < 0.018f) ay = 0;
-      const float targetX = constrain(ay, -1.25f, 1.25f) * GRAVITY;
-      const float targetY = constrain(-ax, -1.25f, 1.25f) * GRAVITY;
-      filteredX += (targetX - filteredX) * SENSOR_FILTER;
-      filteredY += (targetY - filteredY) * SENSOR_FILTER;
-      publishGravity(filteredX, filteredY);
+    if (calibrationRequested) {
+      calibrateImu(bias);
+      gravityX = 0;
+      gravityY = 0;
+      gravityZ = 1;
+      previousUpdate = micros();
+    }
+
+    if (imu.getAccelerometer(accel.x, accel.y, accel.z) &&
+        imu.getGyroscope(gyro.x, gyro.y, gyro.z)) {
+      const uint32_t now = micros();
+      const float dt = constrain((now - previousUpdate) / 1000000.0f,
+                                 0.001f, 0.03f);
+      previousUpdate = now;
+
+      const float ax = accel.x - bias.ax;
+      const float ay = accel.y - bias.ay;
+      const float az = accel.z - bias.az;
+      const float wx = (gyro.x - bias.gx) * DEG_TO_RAD;
+      const float wy = (gyro.y - bias.gy) * DEG_TO_RAD;
+      const float wz = (gyro.z - bias.gz) * DEG_TO_RAD;
+
+      // The gravity vector is fixed in world space. In device coordinates it
+      // rotates by -omega cross gravity, including rotations around all axes.
+      float predictedX = gravityX + (-wy * gravityZ + wz * gravityY) * dt;
+      float predictedY = gravityY + (-wz * gravityX + wx * gravityZ) * dt;
+      float predictedZ = gravityZ + (-wx * gravityY + wy * gravityX) * dt;
+      const float predictedMagnitude =
+        sqrtf(predictedX * predictedX + predictedY * predictedY +
+              predictedZ * predictedZ);
+      if (predictedMagnitude > 0.0001f) {
+        predictedX /= predictedMagnitude;
+        predictedY /= predictedMagnitude;
+        predictedZ /= predictedMagnitude;
+      }
+
+      const float accelMagnitude = sqrtf(ax * ax + ay * ay + az * az);
+      if (accelMagnitude > 0.25f) {
+        const float measuredX = ax / accelMagnitude;
+        const float measuredY = ay / accelMagnitude;
+        const float measuredZ = az / accelMagnitude;
+        const float reliability = constrain(
+          1.0f - fabsf(accelMagnitude - 1.0f) / 0.30f, 0.0f, 1.0f);
+        const float correction =
+          (1.0f - expf(-dt / FUSION_TIME_CONSTANT)) * reliability;
+        gravityX = predictedX + (measuredX - predictedX) * correction;
+        gravityY = predictedY + (measuredY - predictedY) * correction;
+        gravityZ = predictedZ + (measuredZ - predictedZ) * correction;
+        const float gravityMagnitude =
+          sqrtf(gravityX * gravityX + gravityY * gravityY +
+                gravityZ * gravityZ);
+        gravityX /= gravityMagnitude;
+        gravityY /= gravityMagnitude;
+        gravityZ /= gravityMagnitude;
+      } else {
+        gravityX = predictedX;
+        gravityY = predictedY;
+        gravityZ = predictedZ;
+      }
+
+      // Preserve short linear-acceleration impulses as well as fused tilt.
+      float effectiveX = gravityX + (ax - gravityX) * LINEAR_ACCELERATION_GAIN;
+      float effectiveY = gravityY + (ay - gravityY) * LINEAR_ACCELERATION_GAIN;
+      if (fabsf(effectiveX) < DEADZONE_G) effectiveX = 0;
+      if (fabsf(effectiveY) < DEADZONE_G) effectiveY = 0;
+
+      // Exact-board mapping: screen X <- sensor Y, screen Y <- sensor X.
+      publishTilt(effectiveY, effectiveX);
     }
     vTaskDelay(pdMS_TO_TICKS(4));
   }
 }
 
 void solvePhysics(float dt) {
-  float gravityX, gravityY;
+  float tiltX, tiltY;
   portENTER_CRITICAL(&gravityMux);
-  gravityX = gx;
-  gravityY = gy;
+  tiltX = gx;
+  tiltY = gy;
   portEXIT_CRITICAL(&gravityMux);
 
+  const float accelerationX = tiltX * ACCELERATION_PER_G;
+  const float accelerationY = tiltY * ACCELERATION_PER_G;
+  const float drag = expf(-ROLLING_DRAG * dt);
   for (Ball &b : balls) {
-    b.vx = constrain((b.vx + gravityX * dt) * DRAG, -MAX_SPEED, MAX_SPEED);
-    b.vy = constrain((b.vy + gravityY * dt) * DRAG, -MAX_SPEED, MAX_SPEED);
+    b.vx = (b.vx + accelerationX * dt) * drag;
+    b.vy = (b.vy + accelerationY * dt) * drag;
+    const float speed2 = b.vx * b.vx + b.vy * b.vy;
+    if (speed2 > MAX_SPEED * MAX_SPEED) {
+      const float speedScale = MAX_SPEED / sqrtf(speed2);
+      b.vx *= speedScale;
+      b.vy *= speedScale;
+    }
     b.x += b.vx * dt;
     b.y += b.vy * dt;
+
     const float dx = b.x - W * 0.5f, dy = b.y - H * 0.5f;
-    const float limit = min(W, H) * 0.5f - b.r - 3.0f;
-    const float d2 = dx * dx + dy * dy;
-    if (d2 > limit * limit) {
-      const float d = sqrtf(d2), nx = dx / d, ny = dy / d;
+    const float limit = min(W, H) * 0.5f - b.r - 5.0f;
+    const float distance2 = dx * dx + dy * dy;
+    if (distance2 > limit * limit) {
+      const float distance = sqrtf(distance2);
+      const float nx = dx / distance, ny = dy / distance;
       b.x = W * 0.5f + nx * limit;
       b.y = H * 0.5f + ny * limit;
-      const float outward = b.vx * nx + b.vy * ny;
-      if (outward > 0) {
-        b.vx -= (1.0f + RESTITUTION) * outward * nx;
-        b.vy -= (1.0f + RESTITUTION) * outward * ny;
+      const float outwardSpeed = b.vx * nx + b.vy * ny;
+      if (outwardSpeed > 0) {
+        b.vx -= (1.0f + WALL_RESTITUTION) * outwardSpeed * nx;
+        b.vy -= (1.0f + WALL_RESTITUTION) * outwardSpeed * ny;
       }
     }
   }
 
-  for (int i = 0; i < BALL_COUNT; ++i) for (int j = i + 1; j < BALL_COUNT; ++j) {
-    Ball &a = balls[i], &b = balls[j];
-    float dx = b.x - a.x, dy = b.y - a.y;
-    float minD = a.r + b.r, d2 = dx * dx + dy * dy;
-    if (d2 >= minD * minD || d2 < 0.001f) continue;
-    float d = sqrtf(d2), nx = dx / d, ny = dy / d;
-    float overlap = minD - d;
-    a.x -= nx * overlap * 0.5f; a.y -= ny * overlap * 0.5f;
-    b.x += nx * overlap * 0.5f; b.y += ny * overlap * 0.5f;
-    float rel = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
-    if (rel < 0) {
-      float impulse = -(1.0f + RESTITUTION) * rel * 0.5f;
-      a.vx -= impulse * nx; a.vy -= impulse * ny;
-      b.vx += impulse * nx; b.vy += impulse * ny;
+  // A couple of inexpensive solver passes keep the equal-mass spheres
+  // separated even when gravity presses them together against the rim.
+  for (int pass = 0; pass < 2; ++pass) {
+    for (int i = 0; i < BALL_COUNT; ++i) {
+      for (int j = i + 1; j < BALL_COUNT; ++j) {
+        Ball &a = balls[i];
+        Ball &b = balls[j];
+        float dx = b.x - a.x;
+        float dy = b.y - a.y;
+        const float minimumDistance = a.r + b.r;
+        const float distance2 = dx * dx + dy * dy;
+        if (distance2 >= minimumDistance * minimumDistance) continue;
+
+        float nx;
+        float ny;
+        float distance;
+        if (distance2 > 0.0001f) {
+          distance = sqrtf(distance2);
+          nx = dx / distance;
+          ny = dy / distance;
+        } else {
+          // Deterministic fallback for coincident centers.
+          distance = 0;
+          nx = 1;
+          ny = 0;
+        }
+
+        const float correction = (minimumDistance - distance) * 0.5f;
+        a.x -= nx * correction;
+        a.y -= ny * correction;
+        b.x += nx * correction;
+        b.y += ny * correction;
+
+        const float relativeNormalSpeed =
+          (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+        if (relativeNormalSpeed < 0) {
+          const float impulse =
+            -(1.0f + BALL_RESTITUTION) * relativeNormalSpeed * 0.5f;
+          a.vx -= impulse * nx;
+          a.vy -= impulse * ny;
+          b.vx += impulse * nx;
+          b.vy += impulse * ny;
+        }
+      }
+    }
+
+    // Collision correction can push a sphere just outside the round display.
+    for (Ball &b : balls) {
+      const float dx = b.x - W * 0.5f;
+      const float dy = b.y - H * 0.5f;
+      const float limit = min(W, H) * 0.5f - b.r - 5.0f;
+      const float distance2 = dx * dx + dy * dy;
+      if (distance2 <= limit * limit) continue;
+      const float distance = sqrtf(distance2);
+      const float nx = dx / distance;
+      const float ny = dy / distance;
+      b.x = W * 0.5f + nx * limit;
+      b.y = H * 0.5f + ny * limit;
+      const float outwardSpeed = b.vx * nx + b.vy * ny;
+      if (outwardSpeed > 0) {
+        b.vx -= (1.0f + WALL_RESTITUTION) * outwardSpeed * nx;
+        b.vy -= (1.0f + WALL_RESTITUTION) * outwardSpeed * ny;
+      }
     }
   }
 }
@@ -211,38 +435,74 @@ void drawBall(const Ball &ball) {
   }
 }
 
+uint8_t tinyGlyphRow(char c, int row) {
+  static const uint8_t digits[10][5] = {
+    {0b111, 0b101, 0b101, 0b101, 0b111},
+    {0b010, 0b110, 0b010, 0b010, 0b111},
+    {0b111, 0b001, 0b111, 0b100, 0b111},
+    {0b111, 0b001, 0b111, 0b001, 0b111},
+    {0b101, 0b101, 0b111, 0b001, 0b001},
+    {0b111, 0b100, 0b111, 0b001, 0b111},
+    {0b111, 0b100, 0b111, 0b101, 0b111},
+    {0b111, 0b001, 0b010, 0b010, 0b010},
+    {0b111, 0b101, 0b111, 0b101, 0b111},
+    {0b111, 0b101, 0b111, 0b001, 0b111}
+  };
+  if (c >= '0' && c <= '9') return digits[c - '0'][row];
+  if (c == 'F') {
+    static const uint8_t glyph[5] = {0b111, 0b100, 0b110, 0b100, 0b100};
+    return glyph[row];
+  }
+  if (c == 'P') {
+    static const uint8_t glyph[5] = {0b110, 0b101, 0b110, 0b100, 0b100};
+    return glyph[row];
+  }
+  if (c == 'S') {
+    static const uint8_t glyph[5] = {0b111, 0b100, 0b111, 0b001, 0b111};
+    return glyph[row];
+  }
+  if (c == '.') return row == 4 ? 0b010 : 0;
+  return 0;
+}
+
+void drawFpsOverlay() {
+  const int roundedFps = constrain(int(displayedFps + 0.5f), 0, 999);
+  char label[12];
+  snprintf(label, sizeof(label), "FPS %03d", roundedFps);
+  constexpr int scale = 3;
+  constexpr int glyphAdvance = 4 * scale;
+  const int length = strlen(label);
+  const int width = length * glyphAdvance - scale;
+  const int startX = (W - width) / 2;
+  constexpr int startY = 10;
+  const uint16_t color = rgb565(82, 90, 108);
+
+  for (int index = 0; index < length; ++index) {
+    for (int row = 0; row < 5; ++row) {
+      const uint8_t bits = tinyGlyphRow(label[index], row);
+      for (int column = 0; column < 3; ++column) {
+        if ((bits & (1 << (2 - column))) == 0) continue;
+        const int x = startX + index * glyphAdvance + column * scale;
+        const int y = startY + row * scale;
+        for (int py = 0; py < scale; ++py) {
+          for (int px = 0; px < scale; ++px) {
+            frame[(y + py) * W + x + px] = color;
+          }
+        }
+      }
+    }
+  }
+}
+
 void render() {
   std::fill_n(frame, W * H, rgb565(6, 8, 16));
   // Painter's order gives natural-looking overlaps.
   for (const Ball &b : balls) drawBall(b);
+  drawFpsOverlay();
 
-  static bool firstFrame = true;
-  if (firstFrame) {
-    display->draw16bitRGBBitmap(0, 0, frame, W, H);
-    firstFrame = false;
-  } else {
-    // Send only each ball's swept rectangle. The framebuffer already contains
-    // the final composited scene, so overlaps remain visually correct.
-    for (int i = 0; i < BALL_COUNT; ++i) {
-      const Ball &b = balls[i];
-      const int radius = b.spriteSize / 2 + 2;
-      const int currentX = int(b.x), currentY = int(b.y);
-      const int x0 = max(0, min(previousX[i], currentX) - radius);
-      const int y0 = max(0, min(previousY[i], currentY) - radius);
-      const int x1 = min(W - 1, max(previousX[i], currentX) + radius);
-      const int y1 = min(H - 1, max(previousY[i], currentY) + radius);
-      const int width = x1 - x0 + 1, height = y1 - y0 + 1;
-      for (int row = 0; row < height; ++row) {
-        memcpy(transferBuffer + row * width, frame + (y0 + row) * W + x0,
-               width * sizeof(uint16_t));
-      }
-      display->draw16bitRGBBitmap(x0, y0, transferBuffer, width, height);
-    }
-  }
-  for (int i = 0; i < BALL_COUNT; ++i) {
-    previousX[i] = int(balls[i].x);
-    previousY[i] = int(balls[i].y);
-  }
+  // Pixels and sprites are stored in the panel's byte order, allowing the
+  // QSPI driver to send the PSRAM framebuffer as one direct bulk transfer.
+  display->draw16bitBeRGBBitmap(0, 0, frame, W, H);
 }
 } // namespace
 
@@ -255,8 +515,7 @@ void setup() {
   display->begin(80000000);
   display->setBrightness(220);
   frame = static_cast<uint16_t *>(ps_malloc(W * H * sizeof(uint16_t)));
-  transferBuffer = static_cast<uint16_t *>(ps_malloc(W * H * sizeof(uint16_t)));
-  if (!frame || !transferBuffer) {
+  if (!frame) {
     Serial.println("ERROR: framebuffer allocation failed"); while (true) delay(1000);
   }
   if (!imu.begin(Wire, QMI8658_L_SLAVE_ADDRESS, IIC_SDA, IIC_SCL)) {
@@ -265,13 +524,13 @@ void setup() {
   imu.configAccelerometer(SensorQMI8658::ACC_RANGE_4G,
                           SensorQMI8658::ACC_ODR_500Hz,
                           SensorQMI8658::LPF_MODE_0);
+  imu.configGyroscope(SensorQMI8658::GYR_RANGE_512DPS,
+                      SensorQMI8658::GYR_ODR_448_4Hz,
+                      SensorQMI8658::LPF_MODE_0);
   imu.enableAccelerometer();
+  imu.enableGyroscope();
   resetBalls();
   for (Ball &ball : balls) buildSphereSprite(ball);
-  for (int i = 0; i < BALL_COUNT; ++i) {
-    previousX[i] = int(balls[i].x);
-    previousY[i] = int(balls[i].y);
-  }
   BaseType_t taskCreated = xTaskCreatePinnedToCore(
     sensorTask, "imu", 4096, nullptr, 3, nullptr, 0);
   if (taskCreated != pdPASS) {
@@ -281,6 +540,10 @@ void setup() {
 }
 
 void loop() {
+  if (recenterRequested) {
+    recenterBalls();
+    recenterRequested = false;
+  }
   static uint32_t previous = micros();
   static float accumulator = 0;
   uint32_t now = micros();
@@ -289,11 +552,12 @@ void loop() {
   while (accumulator >= FIXED_DT) { solvePhysics(FIXED_DT); accumulator -= FIXED_DT; }
   render();
 
-  static uint32_t frames = 0, reportAt = millis();
+  static uint32_t frames = 0, fpsWindowStart = millis();
   ++frames;
-  if (millis() - reportAt >= 2000) {
-    Serial.printf("FPS: %.1f\n", frames * 1000.0f / (millis() - reportAt));
+  const uint32_t fpsNow = millis();
+  if (fpsNow - fpsWindowStart >= 250) {
+    displayedFps = frames * 1000.0f / (fpsNow - fpsWindowStart);
     frames = 0;
-    reportAt = millis();
+    fpsWindowStart = fpsNow;
   }
 }
